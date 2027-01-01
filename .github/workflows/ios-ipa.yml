@@ -1,0 +1,119 @@
+name: iOS unsigned IPA
+
+# Builds the iOS app for a physical device (arm64, Release) without code signing
+# and publishes the resulting .ipa to a GitHub release. The IPA is meant for
+# LiveContainer / SideStore-style sideloading, which re-signs or bypasses signing.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (tag, branch or SHA) of opencode-mobile to build"
+        required: true
+        default: "v0.28.0"
+      release_tag:
+        description: "Release tag to create/update with the IPA"
+        required: true
+        default: "v0.28.0-ipa"
+      upload_release:
+        description: "Create or update the GitHub release"
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  ios-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-read-only: false
+
+      - name: Cache the Kotlin/Native toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
+          restore-keys: konan-${{ runner.os }}-
+
+      - name: Show Xcode and Java versions
+        run: |
+          xcodebuild -version
+          java -version
+
+      - name: Build the iOS app for device (unsigned)
+        working-directory: iosApp
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project iosApp.xcodeproj \
+            -target iosApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY= \
+            CODE_SIGN_ENTITLEMENTS= \
+            DEVELOPMENT_TEAM= \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | tail -n 120
+
+      - name: Package the IPA
+        run: |
+          set -euo pipefail
+          APP="$(find iosApp -type d -name 'OpenCodeMobile.app' -path '*Release-iphoneos*' | head -n 1)"
+          if [ -z "$APP" ]; then
+            echo "OpenCodeMobile.app not found; searching build output"
+            find iosApp -type d -name '*.app' || true
+            exit 1
+          fi
+          echo "App bundle: $APP"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          REF="${{ inputs.ref }}"
+          IPA="OpenCode-Mobile-${REF}-unsigned.ipa"
+          zip -qry "$IPA" Payload
+          shasum -a 256 "$IPA" | tee "${IPA}.sha256"
+          ls -lh "$IPA"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-unsigned-ipa
+          path: |
+            *.ipa
+            *.ipa.sha256
+          if-no-files-found: error
+
+      - name: Publish the release
+        if: ${{ inputs.upload_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          NOTES="Unsigned iOS device build (arm64, Release) of beppe2880/opencode-mobile ${SOURCE_REF}, built from source on GitHub Actions macOS. Intended for LiveContainer. No code signing, no App Group / widget support; LiveContainer applies its own signing and keychain hooks."
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "$IPA" "${IPA}.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" "$IPA" "${IPA}.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "OpenCode Mobile ${SOURCE_REF} (unsigned IPA)" \
+              --notes "$NOTES"
+          fi
