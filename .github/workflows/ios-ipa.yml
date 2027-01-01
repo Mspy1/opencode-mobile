@@ -14,6 +14,10 @@ on:
         description: "Release tag to create/update with the IPA"
         required: true
         default: "v0.28.0-ipa"
+      runner:
+        description: "GitHub-hosted macOS runner label (Intel runners have 14 GB RAM)"
+        required: true
+        default: "macos-26-intel"
       upload_release:
         description: "Create or update the GitHub release"
         type: boolean
@@ -26,8 +30,8 @@ permissions:
 jobs:
   ios-ipa:
     name: Build unsigned IPA
-    runs-on: macos-latest
-    timeout-minutes: 90
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,10 +53,20 @@ jobs:
           key: konan-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
           restore-keys: konan-${{ runner.os }}-
 
-      - name: Show Xcode and Java versions
+      - name: Raise Gradle/Kotlin heap for the Release framework link
+        # The Kotlin/Native Release framework link (LTO devirtualization) needs more
+        # than the 4 GB configured in android/gradle.properties and OOMs otherwise.
+        run: |
+          set -euo pipefail
+          sed -i '' 's/-Xmx4096m/-Xmx10g/' android/gradle.properties
+          printf '\nkotlin.native.jvmArgs=-Xmx10g -XX:+UseParallelGC\n' >> android/gradle.properties
+          grep -nE 'jvmargs|jvmArgs' android/gradle.properties
+
+      - name: Show Xcode, Java and memory info
         run: |
           xcodebuild -version
           java -version
+          sysctl -n hw.memsize hw.ncpu || true
 
       - name: Build the iOS app for device (unsigned)
         working-directory: iosApp
@@ -70,6 +84,14 @@ jobs:
             CODE_SIGN_ENTITLEMENTS= \
             DEVELOPMENT_TEAM= \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log" | tail -n 120
+
+      - name: Upload xcodebuild log on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          retention-days: 7
 
       - name: Package the IPA
         run: |
